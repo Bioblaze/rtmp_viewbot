@@ -1,0 +1,80 @@
+{
+  "document": "plan/tiers/tier-2-hls-connectivity.md",
+  "tasks": [
+    {
+      "id": 1,
+      "title": "HLS package initialization with error types",
+      "description": "Create the HLS subpackage and define HLS-specific exception classes.\n\n1. Create `src/rtmp_viewbot/hls/__init__.py` with:\n   - Import `ViewbotError` from `rtmp_viewbot`.\n   - Define `HLSError(ViewbotError)` as the base exception for all HLS-related errors.\n   - Define `PlaylistParseError(HLSError)` for errors encountered while parsing M3U8 playlists.\n   - Define `StreamConnectionError(HLSError)` for errors encountered while connecting to or fetching from an HLS endpoint.\n\n2. Create `tests/hls/__init__.py` as an empty file to make `tests/hls/` a Python test subpackage.\n\nUse absolute package imports (e.g., `from rtmp_viewbot import ViewbotError`).",
+      "dependencies": [],
+      "dependencies_cross": [
+        { "task_id": 2, "document": "tier-1-foundation" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "M3U8 Playlist Parser data models and functions",
+      "description": "Create `src/rtmp_viewbot/hls/parser.py` implementing M3U8 playlist parsing with dataclasses and pure-Python string parsing.\n\n### Data Models\n\nDefine the following dataclasses:\n\n```python\n@dataclass\nclass Variant:\n    bandwidth: int\n    resolution: tuple[int, int] | None\n    url: str\n\n@dataclass\nclass Segment:\n    uri: str\n    duration: float\n    sequence: int\n    discontinuity: bool = False\n\n@dataclass\nclass MediaPlaylist:\n    target_duration: float\n    media_sequence: int\n    segments: list[Segment]\n    is_endlist: bool = False\n```\n\n### Functions\n\n#### `is_master_playlist(content: str) -> bool`\n- Return `True` if the content contains `#EXT-X-STREAM-INF`, indicating a master playlist.\n- Return `False` otherwise.\n\n#### `parse_master_playlist(content: str, base_url: str) -> list[Variant]`\n- Parse lines of an M3U8 master playlist.\n- For each `#EXT-X-STREAM-INF` line, extract `BANDWIDTH` (required) and `RESOLUTION` (optional, parse `WIDTHxHEIGHT` into a `(int, int)` tuple).\n- The line immediately following `#EXT-X-STREAM-INF` is the variant URL.\n- Resolve relative URLs against `base_url` using `urllib.parse.urljoin`.\n- Return a list of `Variant` objects sorted by bandwidth descending.\n\n#### `parse_media_playlist(content: str, base_url: str) -> MediaPlaylist`\n- Extract `#EXT-X-TARGETDURATION` → `target_duration`.\n- Extract `#EXT-X-MEDIA-SEQUENCE` → `media_sequence` (default `0` if absent).\n- For each `#EXTINF:<duration>,` line, the next non-tag line is the segment URI.\n- Track `#EXT-X-DISCONTINUITY` tags: set `discontinuity=True` on the next segment after a discontinuity tag.\n- Check for `#EXT-X-ENDLIST` → set `is_endlist=True`.\n- Assign `sequence` numbers starting from `media_sequence`, incrementing per segment.\n- Resolve relative segment URIs against `base_url` using `urllib.parse.urljoin`.\n\nAll parsing must use string operations and `urllib.parse` only — no third-party M3U8 libraries.",
+      "dependencies": [1],
+      "dependencies_cross": []
+    },
+    {
+      "id": 3,
+      "title": "HLS Client for fetching and interpreting playlists",
+      "description": "Create `src/rtmp_viewbot/hls/client.py` implementing the `HLSClient` class for HTTP-based playlist retrieval.\n\n### `HLSClient` Class\n\n#### `__init__(self, stream_url: str, session: requests.Session | None = None)`\n- Store `stream_url` as an instance attribute.\n- If `session` is `None`, create a new `requests.Session()`.\n- Set a default `User-Agent` header on the session (e.g., `\"rtmp-viewbot/0.1\"`).\n\n#### `fetch_playlist(self) -> str`\n- Perform `self.session.get(self.stream_url, timeout=10)`.\n- Call `response.raise_for_status()` to raise `requests.HTTPError` on non-2xx responses.\n- Return `response.text`.\n\n#### `get_media_playlist(self) -> MediaPlaylist`\n- Call `fetch_playlist()` to get raw content.\n- If `is_master_playlist(content)` is `True`:\n  - Parse variants with `parse_master_playlist` using `self.stream_url` as `base_url`.\n  - Select the variant with the highest bandwidth (first in list since sorted descending).\n  - Update `self.stream_url` to the selected variant URL.\n  - Fetch the variant playlist with a second `fetch_playlist()` call.\n- Parse and return the media playlist using `parse_media_playlist` with `self.stream_url` as `base_url`.\n\n#### `get_variants(self) -> list[Variant]`\n- Call `fetch_playlist()`.\n- If it is a master playlist, parse and return variants using `parse_master_playlist`.\n- If it is already a media playlist, return an empty list.\n\nThe class accepts an optional `requests.Session` for dependency injection in tests. Import parser functions and data models from `rtmp_viewbot.hls.parser`.",
+      "dependencies": [2],
+      "dependencies_cross": []
+    },
+    {
+      "id": 4,
+      "title": "Segment Tracker for detecting new HLS segments",
+      "description": "Create `src/rtmp_viewbot/hls/tracker.py` implementing the `SegmentTracker` class for tracking which segments have already been seen.\n\n### `SegmentTracker` Class\n\n#### `__init__(self, max_history: int = 1000)`\n- Initialize an empty `set[int]` called `_seen` for storing seen sequence numbers.\n- Store `max_history` to cap the size of the seen set.\n\n#### `update(self, playlist: MediaPlaylist) -> list[Segment]`\n- Iterate through `playlist.segments`.\n- Collect segments whose `sequence` is not in the `_seen` set.\n- Add new sequence numbers to the `_seen` set.\n- If the `_seen` set exceeds `max_history`, evict the oldest (lowest) sequence numbers to stay within bounds.\n- Return the list of new segments in sequence order.\n\n#### `reset(self) -> None`\n- Clear the `_seen` set entirely.\n\nImport `MediaPlaylist` and `Segment` from `rtmp_viewbot.hls.parser`.",
+      "dependencies": [2],
+      "dependencies_cross": []
+    },
+    {
+      "id": 5,
+      "title": "Stream Monitor with threaded polling and exponential backoff",
+      "description": "Create `src/rtmp_viewbot/monitor.py` implementing the `StreamMonitor` class for continuous HLS stream monitoring.\n\n### `StreamMonitor` Class\n\n#### `__init__(self, stream_url: str, poll_interval: float = 2.0, on_new_segments: Callable[[list[Segment]], None] | None = None, max_retries: int = 5)`\n- Create an `HLSClient` with the given `stream_url`.\n- Create a `SegmentTracker`.\n- Store `poll_interval` and `on_new_segments` callback.\n- Create a `threading.Event` called `_stop_event` for shutdown signaling.\n- Store `max_retries` for backoff configuration.\n- Initialize `_retry_count = 0`.\n\n#### `start(self) -> None`\n- Start a daemon thread running `_poll_loop`.\n- Log an INFO message indicating monitoring has started.\n\n#### `stop(self) -> None`\n- Set `_stop_event`.\n- Join the poll thread with a timeout.\n- Log an INFO message indicating monitoring has stopped.\n\n#### `_poll_loop(self) -> None`\n- Loop until `_stop_event.is_set()`.\n- On each iteration:\n  1. Try to fetch the media playlist via `HLSClient.get_media_playlist()`.\n  2. Pass the playlist to `SegmentTracker.update()` to get new segments.\n  3. If new segments exist and `on_new_segments` callback is set, invoke the callback.\n  4. Reset `_retry_count` to 0 on success.\n  5. Wait `poll_interval` seconds using `_stop_event.wait(poll_interval)` (allows early exit on stop).\n- On `requests.HTTPError` with status 429 or 5xx:\n  - Increment `_retry_count`.\n  - If `_retry_count > max_retries`, log ERROR and continue with capped backoff.\n  - Compute backoff: `min(2 ** _retry_count, 60)` seconds.\n  - Log a WARNING with the retry count and backoff duration.\n  - Wait the backoff period using `_stop_event.wait(backoff)`.\n- On other exceptions: log ERROR, wait `poll_interval`, continue.\n\nUse `rtmp_viewbot.logger.setup_logger` for logging. Import `HLSClient` from `rtmp_viewbot.hls.client` and `SegmentTracker` from `rtmp_viewbot.hls.tracker`.",
+      "dependencies": [3, 4],
+      "dependencies_cross": [
+        { "task_id": 4, "document": "tier-1-foundation" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "M3U8 Parser unit tests",
+      "description": "Create `tests/hls/test_parser.py` with the following test cases using pytest.\n\nImport from `rtmp_viewbot.hls.parser`: `parse_master_playlist`, `parse_media_playlist`, `is_master_playlist`, `Variant`, `Segment`, `MediaPlaylist`.\n\n| Test Case | Description |\n|---|---|\n| `test_parse_master_playlist` | Provide a multi-variant master playlist string with at least 3 variants having different bandwidths and resolutions. Assert correct number of `Variant` objects, correct bandwidth, resolution, and URLs. Assert sorted by bandwidth descending. |\n| `test_parse_master_playlist_relative_urls` | Provide variant URLs as relative paths (e.g., `low/stream.m3u8`). Use a base URL like `http://example.com/live/`. Assert the returned URLs are resolved to absolute URLs (e.g., `http://example.com/live/low/stream.m3u8`). |\n| `test_parse_media_playlist` | Provide a media playlist with `#EXT-X-TARGETDURATION:10`, `#EXT-X-MEDIA-SEQUENCE:100`, and at least 3 `#EXTINF` segments. Assert `target_duration == 10.0`, `media_sequence == 100`, correct segment count, correct durations, and sequence numbers starting from 100. |\n| `test_parse_media_playlist_discontinuity` | Include `#EXT-X-DISCONTINUITY` before one segment in the playlist. Assert that segment's `discontinuity` field is `True` and all other segments have `discontinuity == False`. |\n| `test_parse_media_playlist_endlist` | Include `#EXT-X-ENDLIST` at the end of the playlist. Assert `is_endlist` is `True`. |\n| `test_parse_media_playlist_no_endlist` | Omit `#EXT-X-ENDLIST`. Assert `is_endlist` is `False`. |\n| `test_parse_media_playlist_relative_uris` | Provide segment URIs as relative paths. Assert they are resolved against the base URL to absolute URIs. |\n| `test_is_master_playlist_true` | Provide content containing `#EXT-X-STREAM-INF`. Assert returns `True`. |\n| `test_is_master_playlist_false` | Provide content without `#EXT-X-STREAM-INF` (a media playlist). Assert returns `False`. |",
+      "dependencies": [2],
+      "dependencies_cross": [
+        { "task_id": 5, "document": "tier-1-foundation" }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "HLS Client unit tests",
+      "description": "Create `tests/hls/test_client.py` with the following test cases using pytest. Use `unittest.mock.patch` or a mock session to avoid real HTTP calls.\n\nImport from `rtmp_viewbot.hls.client`: `HLSClient`. Import from `rtmp_viewbot.hls.parser`: `MediaPlaylist`, `Variant`.\n\n| Test Case | Description |\n|---|---|\n| `test_fetch_playlist_success` | Mock the session's `get` method to return a `Mock` response with `status_code=200`, `text` containing valid M3U8 content, and `raise_for_status` as a no-op. Assert `fetch_playlist()` returns the expected text. |\n| `test_fetch_playlist_http_error` | Mock the session's `get` method to return a response where `raise_for_status()` raises `requests.HTTPError`. Assert `requests.HTTPError` is raised when calling `fetch_playlist()`. |\n| `test_get_media_playlist_direct` | Mock `fetch_playlist` to return a media playlist string (not a master). Assert `get_media_playlist()` returns a `MediaPlaylist` with the correct segments, `target_duration`, and `media_sequence`. |\n| `test_get_media_playlist_via_master` | Mock `fetch_playlist` with `side_effect` to return a master playlist string on the first call and a media playlist string on the second call. Assert the highest bandwidth variant is auto-selected (verify `self.stream_url` is updated) and a valid `MediaPlaylist` is returned. |\n| `test_get_variants_from_master` | Mock `fetch_playlist` to return a master playlist. Assert `get_variants()` returns a non-empty list of `Variant` objects with correct bandwidth values. |\n| `test_get_variants_from_media` | Mock `fetch_playlist` to return a media playlist. Assert `get_variants()` returns an empty list. |",
+      "dependencies": [3],
+      "dependencies_cross": [
+        { "task_id": 5, "document": "tier-1-foundation" }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Segment Tracker unit tests",
+      "description": "Create `tests/hls/test_tracker.py` with the following test cases using pytest.\n\nImport from `rtmp_viewbot.hls.tracker`: `SegmentTracker`. Import from `rtmp_viewbot.hls.parser`: `MediaPlaylist`, `Segment`.\n\nHelper: create a utility function to build a `MediaPlaylist` from a list of sequence numbers for concise test setup.\n\n| Test Case | Description |\n|---|---|\n| `test_update_new_segments` | Create a `MediaPlaylist` with 3 segments (sequence numbers 0, 1, 2). Call `update()`. Assert all 3 segments are returned as new. |\n| `test_update_no_duplicates` | Call `update()` with a playlist of 3 segments. Call `update()` again with the same playlist. Assert the second call returns an empty list. |\n| `test_update_mixed` | Call `update()` with 3 segments (seq 0, 1, 2), then again with 5 segments (seq 0, 1, 2, 3, 4). Assert the second call returns only segments with seq 3 and 4. |\n| `test_eviction` | Create a `SegmentTracker` with `max_history=5`. Feed 10 segments (seq 0–9) via `update()`. Assert the internal seen set has at most 5 entries. Assert that the oldest sequences (0–4) were evicted and only the newest (5–9) remain. |\n| `test_reset` | Add 3 segments via `update()`. Call `reset()`. Add the same 3 segments again. Assert they are all returned as new on the second `update()` call. |",
+      "dependencies": [4],
+      "dependencies_cross": [
+        { "task_id": 5, "document": "tier-1-foundation" }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Stream Monitor unit tests",
+      "description": "Create `tests/test_monitor.py` with the following test cases using pytest. Use `unittest.mock.patch` and `unittest.mock.Mock`/`MagicMock` to mock `HLSClient` and avoid real HTTP calls.\n\nImport from `rtmp_viewbot.monitor`: `StreamMonitor`. Import from `rtmp_viewbot.hls.parser`: `MediaPlaylist`, `Segment`.\n\n| Test Case | Description |\n|---|---|\n| `test_poll_loop_invokes_callback` | Mock `HLSClient.get_media_playlist` to return a `MediaPlaylist` with new segments. Create a `StreamMonitor` with a mock `on_new_segments` callback and a short `poll_interval` (e.g., 0.1s). Call `start()`, wait briefly (e.g., 0.5s), call `stop()`. Assert the `on_new_segments` callback was called at least once with the correct segments. |\n| `test_poll_loop_no_callback_on_no_new_segments` | Mock `HLSClient.get_media_playlist` to return the same playlist on every call. Start the monitor, wait briefly, stop it. Assert the callback was called exactly once (first poll detects all as new, subsequent polls detect none). |\n| `test_retry_on_server_error` | Mock `HLSClient.get_media_playlist` with `side_effect` to raise `requests.HTTPError` with a mocked 500 response on the first call, then return a valid `MediaPlaylist` on subsequent calls. Use a short `poll_interval`. Start, wait, stop. Assert the callback was eventually invoked. |\n| `test_graceful_shutdown` | Create a `StreamMonitor` with mocked `HLSClient`. Call `start()`, then immediately call `stop()`. Assert the poll thread terminates within 2 seconds (join with timeout). |\n| `test_exponential_backoff` | Mock `HLSClient.get_media_playlist` to always raise `requests.HTTPError` with a mocked 503 response. Patch `StreamMonitor._stop_event.wait` to capture the wait durations. Start the monitor, let it run for a few iterations, stop it. Assert that successive wait durations increase following the `min(2 ** retry_count, 60)` pattern. |",
+      "dependencies": [5],
+      "dependencies_cross": [
+        { "task_id": 5, "document": "tier-1-foundation" }
+      ]
+    }
+  ]
+}
