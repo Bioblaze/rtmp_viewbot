@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import yaml
 
@@ -17,7 +17,7 @@ _ENV_MAP = {
 
 @dataclass
 class Config:
-    stream_url: str = field(default="")
+    stream_url: str
     poll_interval_sec: float = 2.0
     log_level: str = "INFO"
     output_dir: str = "./output"
@@ -66,6 +66,7 @@ def load_config(path: str | None = None) -> Config:
             else:
                 kwargs[cfg_key] = val
 
+    kwargs.setdefault("stream_url", "")
     cfg = Config(**kwargs)
     _validate(cfg)
     return cfg
